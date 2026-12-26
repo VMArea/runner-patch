@@ -1,0 +1,311 @@
+diff --git a/src/Runner.Worker/Handlers/ContainerActionHandler.cs b/src/Runner.Worker/Handlers/ContainerActionHandler.cs
+index 099495c..8a78d2c 100644
+--- a/src/Runner.Worker/Handlers/ContainerActionHandler.cs
++++ b/src/Runner.Worker/Handlers/ContainerActionHandler.cs
+@@ -236,7 +236,7 @@ namespace GitHub.Runner.Worker.Handlers
+             }
+             if (systemConnection.Data.TryGetValue("ResultsServiceUrl", out var resultsUrl) && !string.IsNullOrEmpty(resultsUrl))
+             {
+-                Environment["ACTIONS_RESULTS_URL"] = resultsUrl;
++                Environment["ACTIONS_RESULTS_URL"] = GetResultsUrlForStep(resultsUrl);
+             }
+ 
+             if (ExecutionContext.Global.Variables.TryGetValue("actions_cache_mode", out var cacheMode) && !string.IsNullOrEmpty(cacheMode))
+diff --git a/src/Runner.Worker/Handlers/Handler.cs b/src/Runner.Worker/Handlers/Handler.cs
+index 5d77a05..e4c49c6 100644
+--- a/src/Runner.Worker/Handlers/Handler.cs
++++ b/src/Runner.Worker/Handlers/Handler.cs
+@@ -202,6 +202,26 @@ namespace GitHub.Runner.Worker.Handlers
+ #endif
+         }
+ 
++        // The address of the cache proxy of this machine, when there is one, in place of GitHub's own results address.
++        // A step with VMAREA_CACHE=off in its environment, and every other server than github.com, keeps the original.
++        protected string GetResultsUrlForStep(string resultsUrl)
++        {
++            var proxyUrl = System.Environment.GetEnvironmentVariable("VMAREA_RESULTS_PROXY");
++            if (string.IsNullOrEmpty(proxyUrl) ||
++                !Uri.TryCreate(resultsUrl, UriKind.Absolute, out var original) ||
++                !string.Equals(original.Host, "results-receiver.actions.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
++            {
++                return resultsUrl;
++            }
++
++            if (Environment.TryGetValue("VMAREA_CACHE", out var cache) && string.Equals(cache, "off", StringComparison.OrdinalIgnoreCase))
++            {
++                return resultsUrl;
++            }
++
++            return proxyUrl;
++        }
++
+         protected void AddPrependPathToEnvironment()
+         {
+             // Validate args.
+diff --git a/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs b/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs
+index 85ff327..9cbaec5 100644
+--- a/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs
++++ b/src/Runner.Worker/Handlers/NodeScriptActionHandler.cs
+@@ -70,7 +70,7 @@ namespace GitHub.Runner.Worker.Handlers
+             }
+             if (systemConnection.Data.TryGetValue("ResultsServiceUrl", out var resultsUrl) && !string.IsNullOrEmpty(resultsUrl))
+             {
+-                Environment["ACTIONS_RESULTS_URL"] = resultsUrl;
++                Environment["ACTIONS_RESULTS_URL"] = GetResultsUrlForStep(resultsUrl);
+             }
+ 
+             if (ExecutionContext.Global.Variables.GetBoolean("actions_uses_cache_service_v2") ?? false)
+diff --git a/src/Test/L0/Worker/Handlers/ResultsUrlL0.cs b/src/Test/L0/Worker/Handlers/ResultsUrlL0.cs
+new file mode 100644
+index 0000000..00e943c
+--- /dev/null
++++ b/src/Test/L0/Worker/Handlers/ResultsUrlL0.cs
+@@ -0,0 +1,248 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++using System.Threading;
++using System.Threading.Tasks;
++using GitHub.DistributedTask.Expressions2;
++using GitHub.DistributedTask.ObjectTemplating.Tokens;
++using GitHub.DistributedTask.Pipelines;
++using GitHub.DistributedTask.Pipelines.ContextData;
++using GitHub.DistributedTask.WebApi;
++using GitHub.Runner.Common.Util;
++using GitHub.Runner.Worker;
++using GitHub.Runner.Worker.Container;
++using GitHub.Runner.Worker.Container.ContainerHooks;
++using GitHub.Runner.Worker.Dap;
++using GitHub.Runner.Worker.Handlers;
++using Moq;
++using Xunit;
++using Pipelines = GitHub.DistributedTask.Pipelines;
++
++namespace GitHub.Runner.Common.Tests.Worker.Handlers
++{
++    // Which results address a step gets, for both kinds of actions, and that the off switch is read from the workflow, job and step.
++    public sealed class ResultsUrlL0
++    {
++        private const string Original = "https://results-receiver.actions.githubusercontent.com/";
++        private const string Proxy = "http://169.254.77.1:17941/";
++
++        [Theory]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Worker")]
++        [InlineData(null, Original, null, Original)]
++        [InlineData("", Original, null, Original)]
++        [InlineData(Proxy, Original, null, Proxy)]
++        [InlineData(Proxy, Original, "on", Proxy)]
++        [InlineData(Proxy, Original, "", Proxy)]
++        [InlineData(Proxy, Original, "off", Original)]
++        [InlineData(Proxy, "https://results-receiver.actions.example.ghe.com/", null, "https://results-receiver.actions.example.ghe.com/")]
++        [InlineData(Proxy, "https://results-receiver.actions.githubusercontent.com.example.com/", null, "https://results-receiver.actions.githubusercontent.com.example.com/")]
++        [InlineData(Proxy, "not an address", null, "not an address")]
++        [InlineData(Proxy, null, null, null)]
++        public async Task StepGetsTheRightAddress(string proxy, string original, string setting, string expected)
++        {
++            var env = new Dictionary<string, string>();
++            if (setting != null)
++            {
++                env["VMAREA_CACHE"] = setting;
++            }
++
++            // The address comes from the machine. A step cannot name another one.
++            env["VMAREA_RESULTS_PROXY"] = "http://step.example/";
++
++            var before = System.Environment.GetEnvironmentVariable("VMAREA_RESULTS_PROXY");
++            System.Environment.SetEnvironmentVariable("VMAREA_RESULTS_PROXY", proxy);
++            try
++            {
++                Assert.Equal(expected, await RunNodeAsync(original, env));
++                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
++                {
++                    Assert.Equal(expected, await RunContainerAsync(original, env));
++                }
++            }
++            finally
++            {
++                System.Environment.SetEnvironmentVariable("VMAREA_RESULTS_PROXY", before);
++            }
++        }
++
++        [Theory]
++        [Trait("Level", "L0")]
++        [Trait("Category", "Worker")]
++        [InlineData(null, null, null)]
++        [InlineData("off", null, "off")]
++        [InlineData(null, "off", "off")]
++        [InlineData("off", "on", "on")]
++        [InlineData("on", "off", "off")]
++        public async Task SettingOfWorkflowJobAndStepReachesTheHandler(string global, string step, string expected)
++        {
++            using (var hc = new TestHostContext(this))
++            {
++                var env = new Dictionary<string, string>(VarUtil.EnvironmentVariableKeyComparer);
++                if (global != null)
++                {
++                    env["VMAREA_CACHE"] = global;
++                }
++
++                var stepEnv = new MappingToken(null, null, null);
++                if (step != null)
++                {
++                    stepEnv.Add(new StringToken(null, null, null, "VMAREA_CACHE"), new StringToken(null, null, null, step));
++                }
++
++                var ec = new Mock<IExecutionContext>();
++                var values = new DictionaryContextData();
++                var github = new GitHubContext();
++                values["github"] = github;
++                ec.SetupAllProperties();
++                ec.Setup(x => x.Global).Returns(new GlobalContext()
++                {
++                    Variables = new Variables(hc, new Dictionary<string, VariableValue>()),
++                    EnvironmentVariables = env,
++                    FileTable = new List<string>(),
++                    StepsContext = new StepsContext(),
++                    WriteDebug = true,
++                });
++                ec.Setup(x => x.ExpressionValues).Returns(values);
++                ec.Setup(x => x.ExpressionFunctions).Returns(new List<IFunctionInfo>());
++                ec.Setup(x => x.StepEnvironmentOverrides).Returns(new List<string>());
++                ec.Setup(x => x.JobContext).Returns(new JobContext());
++                ec.Setup(x => x.CancellationToken).Returns(CancellationToken.None);
++                ec.Setup(x => x.Complete(It.IsAny<TaskResult?>(), It.IsAny<string>(), It.IsAny<string>())).Returns(TaskResult.Succeeded);
++
++                string seen = null;
++                var runner = new Mock<IActionRunner>();
++                runner.Setup(x => x.Condition).Returns("success()");
++                runner.Setup(x => x.ContinueOnError).Returns(new BooleanToken(null, null, null, false));
++                runner.Setup(x => x.Action).Returns(new Pipelines.ActionStep() { Name = "s", Id = Guid.NewGuid(), Environment = stepEnv });
++                runner.Setup(x => x.ExecutionContext).Returns(ec.Object);
++                runner.Setup(x => x.RunAsync()).Callback(() =>
++                {
++                    var context = values["env"] as IEnumerable<KeyValuePair<string, PipelineContextData>>;
++                    seen = context.Where(x => x.Key == "VMAREA_CACHE").Select(x => x.Value.ToString()).SingleOrDefault();
++                }).Returns(Task.CompletedTask);
++
++                ec.Setup(x => x.JobSteps).Returns(new Queue<IStep>(new IStep[] { runner.Object }));
++                ec.Setup(x => x.PostJobSteps).Returns(new Stack<IStep>());
++
++                var background = new BackgroundStepCoordinator();
++                background.Initialize(hc);
++                hc.SetSingleton<IBackgroundStepCoordinator>(background);
++                hc.SetSingleton(new Mock<IDapDebugger>().Object);
++                var steps = new StepsRunner();
++                steps.Initialize(hc);
++                await steps.RunAsync(ec.Object);
++
++                runner.Verify(x => x.RunAsync(), Times.Once());
++                Assert.Equal(expected, seen);
++            }
++        }
++
++        private static ServiceEndpoint Connection(string original)
++        {
++            var connection = new ServiceEndpoint()
++            {
++                Name = WellKnownServiceEndpointNames.SystemVssConnection,
++                Url = new Uri("https://pipelines.actions.githubusercontent.com"),
++                Authorization = new EndpointAuthorization() { Scheme = "Test", Parameters = { { "AccessToken", "token" } } }
++            };
++            if (original != null)
++            {
++                connection.Data["ResultsServiceUrl"] = original;
++            }
++
++            return connection;
++        }
++
++        private static Mock<IExecutionContext> Context(TestHostContext hc, string original, string workspace, IDictionary<string, VariableValue> variables)
++        {
++            var ec = new Mock<IExecutionContext>();
++            ec.SetupAllProperties();
++            ec.Setup(x => x.StepTelemetry).Returns(new ActionsStepTelemetry());
++            ec.Setup(x => x.Global).Returns(new GlobalContext()
++            {
++                Variables = new Variables(hc, variables),
++                Endpoints = new List<ServiceEndpoint> { Connection(original) },
++                PrependPath = new List<string>(),
++                EnvironmentVariables = new Dictionary<string, string>()
++            });
++            ec.Setup(x => x.ExpressionValues).Returns(new DictionaryContextData());
++            ec.Setup(x => x.JobContext).Returns(new JobContext());
++            ec.Setup(x => x.GetGitHubContext("workspace")).Returns(workspace);
++            ec.Setup(x => x.GetMatchers()).Returns(new List<IssueMatcherConfig>());
++            ec.Setup(x => x.ForceCompleted).Returns(new TaskCompletionSource<int>().Task);
++            ec.Setup(x => x.CancellationToken).Returns(CancellationToken.None);
++            return ec;
++        }
++
++        private async Task<string> RunNodeAsync(string original, IDictionary<string, string> env, [CallerMemberName] string testName = "")
++        {
++            using (var hc = new TestHostContext(this, testName))
++            {
++                hc.EnqueueInstance<IActionCommandManager>(new Mock<IActionCommandManager>().Object);
++                var directory = Path.Combine(hc.GetDirectory(WellKnownDirectory.Work), Guid.NewGuid().ToString());
++                Directory.CreateDirectory(directory);
++                File.WriteAllText(Path.Combine(directory, "main.js"), "// noop");
++
++                var stepHost = new Mock<IStepHost>();
++                stepHost.Setup(x => x.DetermineNodeRuntimeVersion(It.IsAny<IExecutionContext>(), It.IsAny<string>())).ReturnsAsync("node24");
++                stepHost.Setup(x => x.ResolvePathForStepHost(It.IsAny<IExecutionContext>(), It.IsAny<string>())).Returns((IExecutionContext ec, string path) => path);
++
++                var handler = new NodeScriptActionHandler();
++                handler.Initialize(hc);
++                handler.ExecutionContext = Context(hc, original, directory, new Dictionary<string, VariableValue>()).Object;
++                handler.StepHost = stepHost.Object;
++                handler.Environment = new Dictionary<string, string>(env);
++                handler.Inputs = new Dictionary<string, string>();
++                handler.ActionDirectory = directory;
++                handler.Action = new RepositoryPathReference() { Name = "actions/cache", Ref = "v5" };
++                handler.Data = new NodeJSActionExecutionData() { Script = "main.js", NodeVersion = "node24" };
++                await handler.RunAsync(ActionRunStage.Main);
++                return handler.Environment.TryGetValue("ACTIONS_RESULTS_URL", out var url) ? url : null;
++            }
++        }
++
++        private async Task<string> RunContainerAsync(string original, IDictionary<string, string> env, [CallerMemberName] string testName = "")
++        {
++            using (var hc = new TestHostContext(this, testName))
++            {
++                hc.EnqueueInstance<IActionCommandManager>(new Mock<IActionCommandManager>().Object);
++                System.Environment.SetEnvironmentVariable(Constants.Hooks.ContainerHooksPath, Path.Combine(hc.GetDirectory(WellKnownDirectory.Root), "hooks.js"));
++                Directory.CreateDirectory(Path.Combine(hc.GetDirectory(WellKnownDirectory.Temp), "_runner_file_commands"));
++                Directory.CreateDirectory(Path.Combine(hc.GetDirectory(WellKnownDirectory.Temp), "_github_workflow"));
++                var workspace = Path.Combine(hc.GetDirectory(WellKnownDirectory.Work), "workspace");
++                Directory.CreateDirectory(workspace);
++
++                ContainerInfo started = null;
++                var hooks = new Mock<IContainerHookManager>();
++                hooks.Setup(x => x.RunContainerStepAsync(It.IsAny<IExecutionContext>(), It.IsAny<ContainerInfo>(), It.IsAny<string>()))
++                    .Callback((IExecutionContext ec, ContainerInfo container, string dockerFile) => { started = container; })
++                    .Returns(Task.CompletedTask);
++                hc.SetSingleton(hooks.Object);
++                hc.SetSingleton(new Mock<IActionManifestManagerWrapper>().Object);
++
++                var variables = new Dictionary<string, VariableValue> { [Constants.Runner.Features.AllowRunnerContainerHooks] = "true" };
++                var handler = new ContainerActionHandler();
++                handler.Initialize(hc);
++                handler.ExecutionContext = Context(hc, original, workspace, variables).Object;
++                handler.Environment = new Dictionary<string, string>(env);
++                handler.Inputs = new Dictionary<string, string>();
++                handler.Action = new ContainerRegistryReference() { Image = "alpine:latest" };
++                handler.Data = new ContainerActionExecutionData() { Image = "docker://alpine:latest" };
++                try
++                {
++                    await handler.RunAsync(ActionRunStage.Main);
++                }
++                finally
++                {
++                    System.Environment.SetEnvironmentVariable(Constants.Hooks.ContainerHooksPath, null);
++                }
++
++                return started.ContainerEnvironmentVariables.TryGetValue("ACTIONS_RESULTS_URL", out var url) ? url : null;
++            }
++        }
++    }
++}
