@@ -1,48 +1,57 @@
-# Patch for the GitHub Actions runner
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
+  <img src=".github/assets/banner-light.png" alt="VMArea runner patch: a small change to the GitHub Actions runner" width="100%">
+</picture>
 
-A small source patch for [actions/runner](https://github.com/actions/runner), and a script that builds it. We use it on our CI runner machines, so that the standard cache steps use a cache close to the machine without a change to the workflow.
+# Runner patch
+
+[![Last commit](https://img.shields.io/github/last-commit/VMArea/runner-patch?style=flat-square&labelColor=0B0C0E&color=C6F432)](https://github.com/VMArea/runner-patch/commits/main)
+[![License: MIT](https://img.shields.io/github/license/VMArea/runner-patch?style=flat-square&labelColor=0B0C0E&color=C6F432)](LICENSE)
+
+The change we make to the [GitHub Actions runner](https://github.com/actions/runner) on [VMArea CI runners](https://vmarea.com/en/runners/), so that standard cache steps use a cache close to the machine. It is not made or endorsed by GitHub.
+
+<p>
+  <a href="https://docs.vmarea.com/en/ci-runners/cache/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/docs-dark.svg"><img src=".github/assets/docs-light.svg" alt="" width="16" height="16" align="absmiddle"></picture>&nbsp;Docs</a>&nbsp;&nbsp;
+  <a href="https://vmarea.com/en/contact/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/support-dark.svg"><img src=".github/assets/support-light.svg" alt="" width="16" height="16" align="absmiddle"></picture>&nbsp;Support</a>
+</p>
 
 ## What it changes
 
-The runner gives every action the address of GitHub's results service in the variable `ACTIONS_RESULTS_URL`. With the patch, a step gets the address in the machine's variable `VMAREA_RESULTS_PROXY` instead, if all of this is true:
+The runner tells each step where GitHub's results service is, in the variable `ACTIONS_RESULTS_URL`. With the patch, a step gets the address of a proxy on the same machine if all of this is true:
 
-1. The variable `VMAREA_RESULTS_PROXY` of the runner process is set. The same variable in a workflow has no effect.
-2. The original address has the host `results-receiver.actions.githubusercontent.com`.
-3. The step does not have `VMAREA_CACHE` set to `off`. It can be set for a workflow, a job or a step, or through `GITHUB_ENV`.
+1. `VMAREA_RESULTS_PROXY` is set for the runner process. Setting it in a workflow has no effect.
+2. The original address is on `results-receiver.actions.githubusercontent.com`.
+3. The step does not have `VMAREA_CACHE` set to `off`.
 
-In every other case the runner does what the original does. The patch covers the two places that set the address: actions that run with Node.js and actions that run in a container. It changes no check, no permission, no update setting and no log of the runner. The runner's own logs and summaries do not use this address.
-
-At the other end of the address is a proxy on the same machine. It sends cache calls to the nearby cache and passes all other calls, such as artifacts, on to GitHub unchanged.
+The proxy sends cache calls to the nearby cache and passes everything else, such as artifacts, to GitHub unchanged. The patch does not touch the runner's checks, permissions, updates or logs.
 
 ## Turn it off
 
+Set this for a workflow, a job or a step, and keep the quotes:
+
 ```yaml
 env:
-  VMAREA_CACHE: off
+  VMAREA_CACHE: "off"
 ```
 
-## Files
+## Build it
 
-| File | Role |
-|---|---|
-| `results-url.patch` | The change and its tests |
-| `build.sh` | Builds the changed library for one release, `linux-x64` or `win-x64` |
-| `inside.sh` | The part of `build.sh` that runs in the build container |
+You need Docker and the official runner package. Compare its checksum with the [release notes](https://github.com/actions/runner/releases) first.
 
-## Build
-
-```
-./build.sh --version 2.339.1 --runtime linux-x64 --package actions-runner-linux-x64-2.339.1.tar.gz --out out
+```sh
+VERSION=2.339.1
+./build.sh --version "$VERSION" --runtime linux-x64 \
+  --package "actions-runner-linux-x64-$VERSION.tar.gz" --out out
 ```
 
-The script needs Docker and the official package, whose checksum you have compared with the release notes. It takes the source of the release tag, checks that the official package was made from the same commit, applies the patch, runs its tests on Linux and writes `Runner.Worker.dll`. Replace that one file in the official package; everything else stays as GitHub released it. `SHA256SUMS` has the checksums of the official and the new file.
+The script takes the source of that release, applies [`results-url.patch`](results-url.patch), runs its tests and writes `Runner.Worker.dll` with a `SHA256SUMS` file. That is the only file to replace in the official package. For Windows, use `win-x64` and the Windows package; the tests run only for Linux.
 
-| Exit code | Meaning |
-|---|---|
-| 0 | Built |
-| 3 | The patch does not fit this release: it does not apply, does not compile or fails its tests. Use the official runner |
-| other | The build failed for another reason, such as the network |
+Exit code 3 means that the patch does not fit the release. Use the official runner then.
+
+## Contributing
+
+This repository shows what runs on our machines, so we do not take feature requests. If you find a mistake in the patch, write to [hello@vmarea.com](mailto:hello@vmarea.com), or to [security@vmarea.com](mailto:security@vmarea.com) if it is a security problem.
 
 ## License
 
-The runner is copyright (c) 2019 GitHub and available under the MIT license, see `LICENSE`. The patch is available under the same license. This project is not made or endorsed by GitHub.
+[MIT](LICENSE), the same as the runner. The runner is copyright 2019 GitHub.
